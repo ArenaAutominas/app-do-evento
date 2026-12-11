@@ -1,22 +1,60 @@
+import { GoogleGenAI } from '@google/genai';
+import { getAI, getGenerativeModel, GoogleAIBackend } from 'firebase/ai';
 import type {
   AiEngineSource,
   CatalogItem,
   CopilotActionCard,
+  CopilotMessage,
   CuratorFilterResult,
   EventBlueprint,
   ExhibitorDeal,
+  MaskedMessage,
 } from '../types/participant';
+import { getStoredGeminiApiKey } from './aiEngineConfig';
 import {
   computeOptimizedWalkingRoute,
   formatBRL,
+  simulateFinancing,
   type OptimizedRoutePlan,
 } from './deterministicEngine';
+import { firebaseApp } from './firebase';
 
 interface AgentApiResponse<T> {
   ok: boolean;
   engineSource?: AiEngineSource;
   data?: T;
   fallbackRequired?: boolean;
+}
+
+let firebaseAiDisabledForSession = false;
+let serverEndpointDisabledForSession = false;
+
+export function resetCloudAiCircuitBreakers(): void {
+  firebaseAiDisabledForSession = false;
+  serverEndpointDisabledForSession = false;
+}
+
+function parseJsonResponse<T>(rawText: string): T | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const cleaned = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1)) as T;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
 }
 
 async function callServerAgent<T>(
@@ -27,26 +65,82 @@ async function callServerAgent<T>(
 ): Promise<{ data: T; engineSource: AiEngineSource } | null> {
   if (isOffline) return null;
 
-  try {
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 9000);
-    const resp = await fetch('/api/agents/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ agent, systemInstruction, prompt }),
-      signal: controller.signal,
-    });
-    window.clearTimeout(timeout);
-
-    if (!resp.ok) return null;
-    const json = (await resp.json()) as AgentApiResponse<T>;
-    if (json.ok && json.data) {
-      return { data: json.data, engineSource: 'gemini' };
+  // 1. Chave Gemini configurada pelo usuário ou VITE_GEMINI_API_KEY
+  const customKey = getStoredGeminiApiKey();
+  if (customKey) {
+    try {
+      const ai = new GoogleGenAI({ apiKey: customKey });
+      const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: prompt,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+        },
+      });
+      const parsed = parseJsonResponse<T>(response.text ?? '');
+      if (parsed) {
+        return { data: parsed, engineSource: 'gemini' };
+      }
+    } catch {
+      // Continua para os próximos provedores
     }
-    return null;
-  } catch {
-    return null;
   }
+
+  // 2. Firebase AI Logic (GoogleAIBackend nativo no projeto Firebase)
+  if (!firebaseAiDisabledForSession) {
+    try {
+      const ai = getAI(firebaseApp, { backend: new GoogleAIBackend() });
+      const model = getGenerativeModel(ai, {
+        model: 'gemini-2.5-flash',
+        systemInstruction,
+        generationConfig: {
+          responseMimeType: 'application/json',
+        },
+      });
+      const result = await model.generateContent(prompt);
+      const parsed = parseJsonResponse<T>(result.response.text());
+      if (parsed) {
+        return { data: parsed, engineSource: 'gemini' };
+      }
+    } catch {
+      firebaseAiDisabledForSession = true;
+    }
+  }
+
+  // 3. Backend Express local/Cloud Run (/api/agents/run) quando disponível
+  if (!serverEndpointDisabledForSession) {
+    try {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 9000);
+      const resp = await fetch('/api/agents/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent, systemInstruction, prompt }),
+        signal: controller.signal,
+      });
+      window.clearTimeout(timeout);
+
+      const contentType = resp.headers.get('content-type') ?? '';
+      if (!resp.ok || !contentType.includes('application/json')) {
+        if (resp.status === 404 || !contentType.includes('application/json')) {
+          serverEndpointDisabledForSession = true;
+        }
+        return null;
+      }
+
+      const json = (await resp.json()) as AgentApiResponse<T>;
+      if (json.ok && json.data) {
+        return { data: json.data, engineSource: 'gemini' };
+      }
+      return null;
+    } catch {
+      serverEndpointDisabledForSession = true;
+      return null;
+    }
+  }
+
+  return null;
 }
 
 function normalizePt(text: string): string {
@@ -258,14 +352,20 @@ export async function runMultimodalCopilotAgent(params: {
   blueprint: EventBlueprint;
   favoriteIds: string[];
   isOffline: boolean;
+  history?: CopilotMessage[];
 }): Promise<{
   replyText: string;
   actions: CopilotActionCard[];
   engineSource: AiEngineSource;
 }> {
-  const { userMessage, blueprint, favoriteIds, isOffline } = params;
+  const { userMessage, blueprint, favoriteIds, isOffline, history = [] } = params;
   const masterSponsor = blueprint.sponsors[0];
   const techSponsor = blueprint.sponsors[1];
+
+  const recentHistoryText = history
+    .slice(-8)
+    .map((m) => `${m.sender === 'usuario' ? 'Participante' : 'Copiloto'}: ${m.text}`)
+    .join('\n');
 
   const remote = await callServerAgent<{
     replyText: string;
@@ -276,17 +376,19 @@ export async function runMultimodalCopilotAgent(params: {
     includeQualificationAction?: boolean;
   }>(
     'copilot',
-    `Você é o Copiloto IA Nativo do participante no evento "${blueprint.eventName}" (${blueprint.venueName}). Responda em Português do Brasil claro, direto e acolhedor (máximo 3 frases). Retorne JSON com: replyText (string), recommendedItemIds (array com até 2 IDs do catálogo quando relevante), includeRouteAction (boolean), includePreApprovalAction (boolean), includeQueueAction (boolean), includeQualificationAction (boolean quando o usuário demonstrar alta intenção de compra/fechamento).`,
-    `Mensagem do participante: "${userMessage}"\nCatálogo: ${JSON.stringify(
+    `Você é o Copiloto IA Nativo do participante no evento "${blueprint.eventName}" (${blueprint.venueName}). Mantenha continuidade com o histórico da conversa e responda em Português do Brasil claro, direto e acolhedor (máximo 3 frases). Retorne JSON com: replyText (string), recommendedItemIds (array com até 2 IDs do catálogo quando relevante), includeRouteAction (boolean), includePreApprovalAction (boolean), includeQueueAction (boolean), includeQualificationAction (boolean quando o usuário demonstrar alta intenção de compra/fechamento).`,
+    `${recentHistoryText ? `Histórico recente:\n${recentHistoryText}\n\n` : ''}Nova mensagem do participante: "${userMessage}"\nFavoritos do participante: ${JSON.stringify(favoriteIds)}\nCatálogo: ${JSON.stringify(
       blueprint.catalog.map((i) => ({
         id: i.id,
         title: i.title,
         category: i.category,
         priceBRL: i.priceBRL,
         locationCode: i.locationCode,
+        benchmarkNote: i.benchmarkNote,
         isLiveOnVenue: i.isLiveOnVenue,
+        verifiedDossier: i.verifiedDossier,
       }))
-    )}\nPatrocinador Master: ${masterSponsor.name} (${masterSponsor.serviceTitle})\nServiço Técnico: ${techSponsor.serviceTitle}`,
+    )}\nPatrocinador Master: ${masterSponsor.name} (${masterSponsor.serviceTitle} - ${masterSponsor.headlineBenefit})\nServiço Técnico: ${techSponsor.serviceTitle} (fila ${techSponsor.queueWaitMinutes} min)`,
     isOffline
   );
 
@@ -361,13 +463,33 @@ export async function runMultimodalCopilotAgent(params: {
     };
   }
 
-  // Fallback Inteligente Local Realista com Action Dispatch real
+  // Fallback Inteligente Local Realista com Memória Conversacional & Action Dispatch real
   const wantsFinance = /(financ|credito|pre-aprov|pre aprov|parcel|master|barter|entrada|simul|carta)/.test(norm);
-  const wantsRoute = /(rota|roteiro|mapa|caminho|onde fica|andar|favorit|pista|vaga)/.test(norm);
+  const wantsRoute = /(rota|roteiro|mapa|caminho|onde fica|andar|favorit|pista|vaga|como chego)/.test(norm);
   const wantsQueue = /(fila|vistoria|senha|diagnostico|escritura|telemetria|laudo|agendar|box)/.test(norm);
   const wantsClose = /(fechar|hoje|comprar|proposta|negociar|especialista|atendimento)/.test(norm);
+  const wantsCompare = /(compar|diferenca|melhor entre|qual vale mais)/.test(norm);
+
+  // Recupera o último item citado no histórico caso o usuário faça pergunta de continuação
+  const lastReferencedItem = (() => {
+    for (let i = history.length - 1; i >= 0; i--) {
+      const msg = history[i];
+      const actionItemId = msg.actions?.find((a) => a.itemId)?.itemId;
+      if (actionItemId) {
+        const found = blueprint.catalog.find((c) => c.id === actionItemId);
+        if (found) return found;
+      }
+      const msgNorm = normalizePt(msg.text);
+      const byTitle = blueprint.catalog.find((c) => msgNorm.includes(normalizePt(c.title).split(' ')[0]));
+      if (byTitle) return byTitle;
+    }
+    return undefined;
+  })();
 
   const budget = extractBudgetFromText(userMessage, blueprint);
+  const hasExplicitFilter =
+    Boolean(budget) || /(suv|moto|drone|trator|erp|ia|quarto|studio|economico|picape|4x4)/.test(norm);
+
   const matchingItems = blueprint.catalog
     .filter((item) => {
       if (budget && item.priceBRL > budget * 1.05) return false;
@@ -381,10 +503,33 @@ export async function runMultimodalCopilotAgent(params: {
     })
     .slice(0, 2);
 
-  const pickedItems = matchingItems.length > 0 ? matchingItems : blueprint.catalog.slice(0, 2);
+  const pickedItems =
+    hasExplicitFilter && matchingItems.length > 0
+      ? matchingItems
+      : lastReferencedItem
+        ? [lastReferencedItem]
+        : matchingItems.length > 0
+          ? matchingItems
+          : blueprint.catalog.slice(0, 2);
+
   const parts: string[] = [];
 
-  if (!wantsFinance && !wantsRoute && !wantsQueue) {
+  if (wantsCompare && blueprint.catalog.length >= 2) {
+    const [a, b] = matchingItems.length >= 2 ? matchingItems : blueprint.catalog.slice(0, 2);
+    parts.push(
+      `Comparando ${a.title} (${formatBRL(a.priceBRL, false)} · ${a.benchmarkNote}) com ${b.title} (${formatBRL(b.priceBRL, false)} · ${b.benchmarkNote}): o primeiro está em ${a.locationCode} com nota de dossiê ${a.dossierScore}/100, enquanto o segundo está em ${b.locationCode} (${b.dossierScore}/100).`
+    );
+    [a, b].forEach((item) => {
+      actions.push({
+        id: `act-item-${item.id}-${Date.now()}`,
+        type: 'item',
+        title: item.title,
+        subtitle: `${formatBRL(item.priceBRL, false)}${item.priceSuffix ?? ''} · ${item.locationCode} · Dossiê ${item.dossierScore}/100`,
+        ctaLabel: 'Abrir detalhes',
+        itemId: item.id,
+      });
+    });
+  } else if (!wantsFinance && !wantsRoute && !wantsQueue) {
     parts.push(
       `Encontrei ${pickedItems.length} opções aderentes no ${blueprint.shortName}${budget ? ` dentro do seu teto de ${formatBRL(budget, false)}` : ''}. Você pode abrir os detalhes ou já simular condição especial abaixo.`
     );
@@ -398,18 +543,16 @@ export async function runMultimodalCopilotAgent(params: {
         itemId: item.id,
       });
     });
-  } else {
-    if (pickedItems.length > 0 && (budget || /(suv|moto|drone|trator|erp|ia|quarto|studio|economico)/.test(norm))) {
-      parts.push(`Separei a melhor opção compatível (${pickedItems[0].title}) para facilitar sua decisão.`);
-      actions.push({
-        id: `act-item-${pickedItems[0].id}-${Date.now()}`,
-        type: 'item',
-        title: pickedItems[0].title,
-        subtitle: `${formatBRL(pickedItems[0].priceBRL, false)}${pickedItems[0].priceSuffix ?? ''} · ${pickedItems[0].locationCode}`,
-        ctaLabel: 'Abrir oferta',
-        itemId: pickedItems[0].id,
-      });
-    }
+  } else if (pickedItems.length > 0 && (hasExplicitFilter || lastReferencedItem)) {
+    parts.push(`Considerando ${pickedItems[0].title} (${formatBRL(pickedItems[0].priceBRL, false)}):`);
+    actions.push({
+      id: `act-item-${pickedItems[0].id}-${Date.now()}`,
+      type: 'item',
+      title: pickedItems[0].title,
+      subtitle: `${formatBRL(pickedItems[0].priceBRL, false)}${pickedItems[0].priceSuffix ?? ''} · ${pickedItems[0].locationCode}`,
+      ctaLabel: 'Abrir oferta',
+      itemId: pickedItems[0].id,
+    });
   }
 
   if (wantsRoute) {
@@ -427,22 +570,36 @@ export async function runMultimodalCopilotAgent(params: {
   }
 
   if (wantsFinance) {
+    const targetItem = pickedItems[0] ?? blueprint.catalog[0];
+    const sim = simulateFinancing(
+      targetItem.priceBRL,
+      targetItem.benchmarkValueBRL,
+      20,
+      48,
+      masterSponsor.defaultRateMonthlyPct ?? 1.29
+    );
     parts.push(
-      `O ${masterSponsor.name} está com condição exclusiva de evento (${masterSponsor.headlineBenefit}). Você pode emitir a pré-aprovação em 1 toque aqui mesmo.`
+      `Pelo ${masterSponsor.name} (${masterSponsor.headlineBenefit}), com 20% de entrada (${formatBRL(sim.downPaymentBRL, false)}) em 48x, a parcela estimada fica em ${formatBRL(sim.monthlyInstallmentBRL, false)}/mês. Você pode emitir a pré-aprovação em 1 toque aqui mesmo.`
     );
     actions.push({
       id: `act-pre-${Date.now()}`,
       type: 'pre_aprovacao',
       title: `Pré-Aprovação · ${masterSponsor.name}`,
-      subtitle: `${masterSponsor.serviceTitle} · Taxa a partir de ${masterSponsor.defaultRateMonthlyPct ?? 1.29}% a.m.`,
+      subtitle: `${masterSponsor.serviceTitle} · 48x de ~${formatBRL(sim.monthlyInstallmentBRL, false)}`,
       ctaLabel: 'Pré-aprovar em 1 toque',
       sponsorId: masterSponsor.id,
-      estimatedAmountBRL: Math.min(masterSponsor.maxLimitBRL ?? 150000, pickedItems[0]?.priceBRL ?? 120000),
-      itemId: pickedItems[0]?.id,
+      estimatedAmountBRL: Math.min(masterSponsor.maxLimitBRL ?? 150000, targetItem.priceBRL),
+      itemId: targetItem.id,
     });
   }
 
   if (wantsQueue) {
+    const targetItem = pickedItems[0];
+    if (targetItem?.verifiedDossier) {
+      parts.push(
+        `O dossiê ${targetItem.dossierCode} de ${targetItem.title} tem nota ${targetItem.dossierScore}/100.`
+      );
+    }
     parts.push(
       `A fila digital de ${techSponsor.serviceTitle} está em apenas ${techSponsor.queueWaitMinutes} min. Reserve sua senha para ir direto sem espera.`
     );
@@ -454,7 +611,7 @@ export async function runMultimodalCopilotAgent(params: {
       ctaLabel: 'Reservar senha',
       sponsorId: techSponsor.id,
       serviceName: techSponsor.serviceTitle,
-      itemId: pickedItems[0]?.id,
+      itemId: targetItem?.id,
     });
   }
 
@@ -616,6 +773,61 @@ export async function runExhibitorCopilotAgent(params: {
     summaryNote,
     quickReplyForChat,
     triggerSponsorCascade,
+    engineSource: 'local',
+  };
+}
+
+/**
+ * AGENTE 7: Consultor de Negociação no Chat Mascarado (Sugestões contextuais para o participante)
+ */
+export async function runMaskedChatAdvisorAgent(params: {
+  item: CatalogItem;
+  messages: MaskedMessage[];
+  blueprint: EventBlueprint;
+  isOffline: boolean;
+}): Promise<{
+  suggestions: string[];
+  engineSource: AiEngineSource;
+}> {
+  const { item, messages, blueprint, isOffline } = params;
+  const masterSponsor = blueprint.sponsors[0];
+  const recent = messages
+    .slice(-5)
+    .map((m) => `${m.sender}: ${m.text}`)
+    .join('\n');
+
+  const remote = await callServerAgent<{ suggestions: string[] }>(
+    'masked_chat_advisor',
+    `Você é o Agente Consultor de Negociação do participante no "${blueprint.eventName}". Com base no item e no histórico do chat mascarado, gere exatamente 3 sugestões curtas, educadas e estratégicas de mensagem em Português do Brasil para o participante enviar ao expositor. Retorne JSON {"suggestions": [string, string, string]}.`,
+    `Item: ${item.title} (${formatBRL(item.priceBRL, false)}${item.priceSuffix ?? ''}, ${item.benchmarkNote}, local ${item.locationCode}, dossiê ${item.dossierCode}). Benefício patrocinador: ${masterSponsor.name} (${masterSponsor.headlineBenefit}). Histórico:\n${recent || '(início da conversa)'}`,
+    isOffline
+  );
+
+  if (remote?.data?.suggestions && remote.data.suggestions.length >= 2) {
+    return {
+      suggestions: remote.data.suggestions.slice(0, 3),
+      engineSource: 'gemini',
+    };
+  }
+
+  const lastMessage = messages[messages.length - 1];
+  if (lastMessage && lastMessage.sender !== 'participante') {
+    return {
+      suggestions: [
+        `Perfeito! Consegue travar ${item.title} com o benefício do ${masterSponsor.name} hoje?`,
+        `Pode me enviar os detalhes do dossiê ${item.dossierCode} antes da reserva em Escrow?`,
+        `Estou perto de ${item.locationCode}, posso passar aí em 10 minutos para ver ao vivo?`,
+      ],
+      engineSource: 'local',
+    };
+  }
+
+  return {
+    suggestions: [
+      `Olá! ${item.title} ainda está disponível em ${item.locationCode} com condição de evento?`,
+      `Podemos simular 20% de entrada pelo ${masterSponsor.name} e reserva em Escrow?`,
+      `O dossiê ${item.dossierCode} (nota ${item.dossierScore}/100) inclui garantia/laudo completo?`,
+    ],
     engineSource: 'local',
   };
 }

@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Award, MessageSquareLock, Send, ShieldCheck, X } from 'lucide-react';
+import { Award, Loader2, MessageSquareLock, Send, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { formatTime24h } from '../services/deterministicEngine';
-import type { CatalogItem, EventBlueprint, MaskedMessage } from '../types/participant';
+import { runMaskedChatAdvisorAgent } from '../services/participantAgents';
+import type { AiEngineSource, CatalogItem, EventBlueprint, MaskedMessage } from '../types/participant';
 
 interface MaskedChatModalProps {
   item: CatalogItem;
   blueprint: EventBlueprint;
   messages: MaskedMessage[];
+  isOffline?: boolean;
   onClose: () => void;
   onSendMessage: (item: CatalogItem, text: string) => void;
   onSummonMasterSpecialist: (item: CatalogItem) => void;
@@ -16,6 +18,7 @@ export const MaskedChatModal: React.FC<MaskedChatModalProps> = ({
   item,
   blueprint,
   messages,
+  isOffline = false,
   onClose,
   onSendMessage,
   onSummonMasterSpecialist,
@@ -24,6 +27,9 @@ export const MaskedChatModal: React.FC<MaskedChatModalProps> = ({
   const [specialistJoined, setSpecialistJoined] = useState(
     messages.some((m) => m.sender === 'especialista_master')
   );
+  const [aiSuggestions, setAiSuggestions] = useState<string[] | null>(null);
+  const [aiSource, setAiSource] = useState<AiEngineSource | null>(null);
+  const [loadingAi, setLoadingAi] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const masterSponsor = blueprint.sponsors[0];
 
@@ -31,11 +37,28 @@ export const MaskedChatModal: React.FC<MaskedChatModalProps> = ({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
-  const quickReplies = [
+  const quickReplies = aiSuggestions ?? [
     `Olá! Ainda está disponível em ${item.locationCode}?`,
     'Podemos simular com 20% de entrada pelo patrocinador?',
     'Aceita reserva protegida em Escrow hoje?',
   ];
+
+  const handleSuggestWithAi = async () => {
+    if (loadingAi) return;
+    setLoadingAi(true);
+    try {
+      const res = await runMaskedChatAdvisorAgent({
+        item,
+        messages,
+        blueprint,
+        isOffline,
+      });
+      setAiSuggestions(res.suggestions);
+      setAiSource(res.engineSource);
+    } finally {
+      setLoadingAi(false);
+    }
+  };
 
   const handleSend = (content?: string) => {
     const clean = (content ?? text).trim();
@@ -135,8 +158,29 @@ export const MaskedChatModal: React.FC<MaskedChatModalProps> = ({
           <div ref={bottomRef} />
         </div>
 
-        {/* Sugestões rápidas + Input */}
+        {/* Sugestões rápidas + Consultor IA + Input */}
         <div className="p-3 bg-white dark:bg-slate-900 border-t border-slate-200/80 dark:border-white/10 space-y-2 shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => void handleSuggestWithAi()}
+              disabled={loadingAi}
+              className="min-h-[30px] px-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200/80 dark:border-emerald-800/50 text-emerald-800 dark:text-emerald-300 text-[11px] font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              {loadingAi ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Sparkles className="w-3 h-3" />
+              )}
+              <span>{loadingAi ? 'Gerando sugestões...' : 'Sugerir resposta com IA'}</span>
+            </button>
+            {aiSource && (
+              <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                {aiSource === 'gemini' ? 'Gemini Ao Vivo' : 'IA Local'}
+              </span>
+            )}
+          </div>
+
           <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
             {quickReplies.map((q) => (
               <button

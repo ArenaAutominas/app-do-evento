@@ -603,6 +603,24 @@ export default function App() {
     }));
   };
 
+  const handleResetCopilotConversation = () => {
+    const welcomeMsg: CopilotMessage = {
+      id: `welcome-${Date.now()}`,
+      sender: 'copiloto',
+      text: `Olá! Sou o Copiloto IA do ${blueprint.shortName}. Pode perguntar por texto ou áudio — eu lembro do contexto da nossa conversa para comparar opções, simular parcelas e traçar seu roteiro.`,
+      timestampIso: new Date().toISOString(),
+      engineSource: 'local',
+    };
+    setState((prev) => ({
+      ...prev,
+      copilotHistoryByVertical: {
+        ...prev.copilotHistoryByVertical,
+        [prev.activeVerticalId]: [welcomeMsg],
+      },
+    }));
+    showToast('Nova conversa iniciada com o Copiloto IA.');
+  };
+
   const handleMarkCopilotActionCompleted = (messageId: string, actionId: string) => {
     setState((prev) => {
       const history = prev.copilotHistoryByVertical[prev.activeVerticalId] ?? [];
@@ -992,6 +1010,7 @@ export default function App() {
                   favorites={favoritesForVertical}
                   isOffline={state.isOffline}
                   onAppendMessages={handleAppendCopilotMessages}
+                  onResetConversation={handleResetCopilotConversation}
                   onMarkActionCompleted={handleMarkCopilotActionCompleted}
                   onOpenItem={setDetailItem}
                   onOpenRouteOnMap={() => setVisitorTab('mapa')}
@@ -1197,6 +1216,7 @@ export default function App() {
             item={chatItem}
             blueprint={blueprint}
             messages={state.maskedChats[chatItem.id] ?? []}
+            isOffline={state.isOffline}
             onClose={() => setChatItem(null)}
             onSendMessage={handleSendMaskedMessage}
             onSummonMasterSpecialist={handleSummonMasterSpecialist}

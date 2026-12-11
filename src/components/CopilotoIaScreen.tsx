@@ -2,9 +2,11 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   CreditCard,
+  KeyRound,
   Loader2,
   MapPin,
   Mic,
+  RotateCcw,
   Send,
   ShieldCheck,
   Sparkles,
@@ -12,8 +14,16 @@ import {
   Ticket,
   Volume2,
 } from 'lucide-react';
+import {
+  getStoredGeminiApiKey,
+  hasCustomGeminiApiKey,
+  setStoredGeminiApiKey,
+} from '../services/aiEngineConfig';
 import { formatBRL, formatTime24h } from '../services/deterministicEngine';
-import { runMultimodalCopilotAgent } from '../services/participantAgents';
+import {
+  resetCloudAiCircuitBreakers,
+  runMultimodalCopilotAgent,
+} from '../services/participantAgents';
 import type {
   CatalogItem,
   CopilotActionCard,
@@ -28,6 +38,7 @@ interface CopilotoIaScreenProps {
   favorites: string[];
   isOffline: boolean;
   onAppendMessages: (newMessages: CopilotMessage[]) => void;
+  onResetConversation: () => void;
   onMarkActionCompleted: (messageId: string, actionId: string) => void;
   onOpenItem: (item: CatalogItem) => void;
   onOpenRouteOnMap: () => void;
@@ -42,6 +53,7 @@ export const CopilotoIaScreen: React.FC<CopilotoIaScreenProps> = ({
   favorites,
   isOffline,
   onAppendMessages,
+  onResetConversation,
   onMarkActionCompleted,
   onOpenItem,
   onOpenRouteOnMap,
@@ -54,6 +66,9 @@ export const CopilotoIaScreen: React.FC<CopilotoIaScreenProps> = ({
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSec, setRecordingSec] = useState(0);
   const [lgpdBoxesByAction, setLgpdBoxesByAction] = useState<Record<string, boolean>>({});
+  const [showKeyConfig, setShowKeyConfig] = useState(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState(() => getStoredGeminiApiKey());
+  const [hasKey, setHasKey] = useState(() => hasCustomGeminiApiKey());
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const timerRef = useRef<number | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
@@ -96,6 +111,7 @@ export const CopilotoIaScreen: React.FC<CopilotoIaScreenProps> = ({
         blueprint,
         favoriteIds: favorites,
         isOffline,
+        history: messages,
       });
 
       const botMsg: CopilotMessage = {
@@ -220,11 +236,100 @@ export const CopilotoIaScreen: React.FC<CopilotoIaScreenProps> = ({
     }
   };
 
+  const handleSaveApiKey = () => {
+    setStoredGeminiApiKey(apiKeyDraft);
+    resetCloudAiCircuitBreakers();
+    setHasKey(hasCustomGeminiApiKey());
+    setShowKeyConfig(false);
+  };
+
   return (
     <div className="px-3.5 pt-3 pb-24 flex flex-col gap-3">
-      {/* Faixa de 3 Áudios de Demonstração (1 clique) */}
-      <section className="rounded-2xl bg-white/85 dark:bg-slate-900/80 backdrop-blur-xl border border-white/95 dark:border-white/10 shadow-sm p-3 space-y-2">
+      {/* Barra de Status Conversacional & Configuração Gemini */}
+      <section className="rounded-2xl bg-white/85 dark:bg-slate-900/80 backdrop-blur-xl border border-white/95 dark:border-white/10 shadow-sm p-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold ${
+                isOffline
+                  ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                  : hasKey
+                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+              }`}
+            >
+              <Sparkles className="w-3 h-3" />
+              {isOffline
+                ? 'Modo Offline · IA Local'
+                : hasKey
+                  ? 'Gemini 2.5 Flash Ativo'
+                  : 'IA Conversacional (Firebase + Local)'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowKeyConfig((v) => !v)}
+              className="min-h-[32px] px-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+              title="Configurar chave da API Gemini"
+            >
+              <KeyRound className="w-3 h-3" />
+              <span>{hasKey ? 'Chave' : 'Gemini Key'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onResetConversation}
+              disabled={isSending || messages.length <= 1}
+              className="min-h-[32px] px-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-45 text-slate-700 dark:text-slate-200 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+              title="Reiniciar conversa"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Nova</span>
+            </button>
+          </div>
+        </div>
+
+        {showKeyConfig && (
+          <div className="pt-2 border-t border-slate-200/80 dark:border-white/10 space-y-2">
+            <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
+              O app tenta automaticamente <strong>Firebase AI Logic</strong> e o servidor local. Para ativar o <strong>Gemini 2.5 Flash</strong> direto no navegador agora, cole sua chave da API Gemini (salva apenas neste dispositivo):
+            </p>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="password"
+                value={apiKeyDraft}
+                onChange={(e) => setApiKeyDraft(e.target.value)}
+                placeholder="AIza..."
+                className="flex-1 min-h-[38px] px-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-white/15 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+              />
+              <button
+                type="button"
+                onClick={handleSaveApiKey}
+                className="min-h-[38px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shrink-0"
+              >
+                Salvar
+              </button>
+              {hasKey && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApiKeyDraft('');
+                    setStoredGeminiApiKey('');
+                    setHasKey(false);
+                    setShowKeyConfig(false);
+                  }}
+                  className="min-h-[38px] px-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 text-xs font-semibold shrink-0"
+                >
+                  Limpar
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between gap-2 pt-0.5">
           <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
             <Volume2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
             <span>Áudios de Demonstração (1 toque)</span>
