@@ -176,7 +176,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
               }`}
             >
               <MapPin className="w-3 h-3 shrink-0" />
-              <span>No Evento Ao Vivo</span>
+              <span>No Evento</span>
             </button>
           </div>
 
