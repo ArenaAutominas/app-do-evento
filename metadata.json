@@ -1,0 +1,6 @@
+{
+  "name": "App do Participante — Ecossistema Radar do Patrocinador",
+  "description": "PWA multi-eventos, offline-first e Dual-Mode (Visitante e Expositor) com 6 Agentes de IA, mapa interativo, scanner QR, fechamento protegido em Escrow e integração ao vivo com o Radar do Patrocinador.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
